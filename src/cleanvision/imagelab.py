@@ -172,7 +172,9 @@ class Imagelab:
     @staticmethod
     def list_default_issue_types() -> List[str]:
         """Returns a list of the issue types that are run by default in :py:meth:`Imagelab.find_issues`"""
-        return DEFAULT_ISSUE_TYPES
+        # Listing registered custom managers must not add them to future
+        # default audits, which can only reload built-in issue managers.
+        return DEFAULT_ISSUE_TYPES.copy()
 
     @staticmethod
     def list_possible_issue_types() -> List[str]:
@@ -685,6 +687,10 @@ class Imagelab:
     ) -> Imagelab:
         """Loads Imagelab from given path.
 
+        Only load audits from trusted sources. Loading restricts pickle globals
+        to those needed by local image audits, but cannot make arbitrary pickle
+        data safe. Custom objects and unsupported dataset backends are rejected.
+
         Parameters
         ----------
         path : str
@@ -698,6 +704,11 @@ class Imagelab:
         -------
         Imagelab
             Returns a saved instance of Imagelab
+
+        Raises
+        ------
+        pickle.UnpicklingError
+            If the audit references a disallowed global or does not contain an Imagelab.
         """
         imagelab = Serializer.deserialize(path)
         return imagelab
