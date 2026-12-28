@@ -204,6 +204,8 @@ class Imagelab:
         issue_types: Optional[Dict[str, Any]] = None,
         n_jobs: Optional[int] = None,
         verbose: bool = True,
+        *,
+        reference_hashes: Optional[pd.DataFrame] = None,
     ) -> None:
         """Finds issues in the dataset.
         If `issue_types` is not provided, dataset is checked for a default set of issue types.
@@ -220,6 +222,21 @@ class Imagelab:
             Set this to 1 to disable parallel processing (if its causing issues). Windows users may see a speed-up with n_jobs=1.
         verbose : bool, default=True
             If True, prints helpful information while checking for issues.
+        reference_hashes : pd.DataFrame, optional
+            Hashes from earlier batches, indexed by unique string or integer image IDs
+            disjoint from the current dataset. For datasets numbered from zero, rename
+            the reference index to globally unique IDs first. An empty table is ignored.
+
+            Use ``info["exact_duplicates"]["hashes"]`` for exact checks (column ``md5``).
+            For near or combined checks, use ``info["near_duplicates"]["hashes"]``,
+            which also has ``near_hash``, ``hash_type`` and ``hash_size``. The near settings
+            must match the current check (default ``phash``, size 8). MD5 is needed
+            even for near-only checks to exclude groups of exact copies.
+
+            For each requested duplicate check, ``hashes`` and ``sets`` include the
+            supplied references and current images. Scores use the full group size.
+            Only current images appear in ``issues``, summary counts and plots.
+            Reference images are never opened.
 
         Examples
         --------
@@ -249,10 +266,25 @@ class Imagelab:
             }
             imagelab.find_issues(issue_types)
 
+        To check a new batch against earlier images, even after moving them offline:
 
+        .. code-block:: python
+
+            checks = {"exact_duplicates": {}, "near_duplicates": {}}
+            earlier = Imagelab(data_path="batch_1/")
+            earlier.find_issues(checks)
+            hashes = earlier.info["near_duplicates"]["hashes"]
+            current = Imagelab(data_path="batch_2/")
+            current.find_issues(checks, reference_hashes=hashes)
+            # Pass this cumulative table to the next batch.
+            hashes = current.info["near_duplicates"]["hashes"]
 
         """
         to_compute_issues_with_params = self._get_issues_to_compute(issue_types)
+        if reference_hashes is not None and not any(
+            name in to_compute_issues_with_params for name in DUPLICATE_ISSUE_TYPES_LIST
+        ):
+            raise ValueError("reference_hashes requires a duplicate check")
         if verbose:
             print(
                 f"Checking for {', '.join([issue_type for issue_type in to_compute_issues_with_params.keys()])} images ..."
@@ -276,12 +308,18 @@ class Imagelab:
         # find issues
         for issue_type_group, params in issue_type_groups.items():
             issue_manager = self._issue_managers[issue_type_group]
+            extra = (
+                {"reference_hashes": reference_hashes}
+                if issue_type_group == DUPLICATE
+                else {}
+            )
             issue_manager.find_issues(
                 params=params,
                 dataset=self._dataset,
                 imagelab_info=self.info,
                 n_jobs=n_jobs,
                 verbose=verbose,
+                **extra,
             )
 
             # update issues, issue_summary and info
@@ -523,7 +561,12 @@ class Imagelab:
             image_sets_indices = sorted(
                 self.info[issue_type][SETS], key=len, reverse=True
             )
-            image_sets_indices = image_sets_indices[:num_images]
+            # Rank by full set size, but only load images in this dataset.
+            local_sets = (
+                [index for index in group if index in self.issues.index]
+                for group in image_sets_indices
+            )
+            image_sets_indices = [group for group in local_sets if group][:num_images]
             image_sets = []
             for indices in image_sets_indices:
                 image_sets.append([self._dataset[index] for index in indices])
@@ -571,6 +614,7 @@ class Imagelab:
             List of indices of images in the dataset to visualize.
             If the dataset is a local data_path, the indices are filepaths, which is also the index in `imagelab.issues` dataframe.
             If the dataset is a huggingface or torchvision dataset, indices are of type int and corresponding to the indices in the dataset object.
+            When passing a duplicate set, only IDs in the current dataset are displayed.
 
 
         issue_types: List[str], optional
@@ -631,6 +675,9 @@ class Imagelab:
                 cell_size=cell_size,
             )
         elif indices:
+            indices = [i for i in indices if i in self.issues.index]
+            if not indices:
+                return
             images = [cast(Image.Image, self._dataset[i]) for i in indices]
             title_info = {"name": [self._dataset.get_name(i) for i in indices]}
             VizManager.individual_images(

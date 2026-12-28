@@ -10,6 +10,10 @@ from tqdm.auto import tqdm
 
 from cleanvision.dataset.base_dataset import Dataset
 from cleanvision.issue_managers import register_issue_manager, IssueType
+from cleanvision.issue_managers._duplicate_hashes import (
+    group_hashes,
+    validate_reference_hashes,
+)
 from cleanvision.utils.base_issue_manager import IssueManager
 from cleanvision.utils.constants import SETS, DUPLICATE, MAX_PROCS
 from cleanvision.utils.utils import get_is_issue_colname, get_score_colname
@@ -45,7 +49,7 @@ def get_hash(image: Image.Image, params: Dict[str, Any]) -> str:
 
 
 def compute_hash(
-    index: int,
+    index: Union[int, str],
     dataset: Dataset,
     to_compute: List[str],
     params: Dict[str, Any],
@@ -80,6 +84,8 @@ class DuplicateIssueManager(IssueManager):
 
     def update_params(self, params: Dict[str, Any]) -> None:
         for issue_type in self.params:
+            if "reference_hashes" in params.get(issue_type, {}):
+                raise ValueError("Pass reference_hashes directly to find_issues()")
             non_none_params = {
                 k: v for k, v in params.get(issue_type, {}).items() if v is not None
             }
@@ -118,6 +124,7 @@ class DuplicateIssueManager(IssueManager):
         imagelab_info: Optional[Dict[str, Any]] = None,
         n_jobs: Optional[int] = None,
         verbose: Optional[bool] = None,
+        reference_hashes: Optional[pd.DataFrame] = None,
         **kwargs: Any,
     ) -> None:
         super().find_issues(**kwargs)
@@ -129,10 +136,64 @@ class DuplicateIssueManager(IssueManager):
         self.issue_types = list(params.keys())
         self.update_params(params)
 
-        to_compute = self._get_issue_types_to_compute(self.issue_types, imagelab_info)
-        issue_type_hash_mapping: Dict[str, Any] = {
-            issue_type: {} for issue_type in to_compute
-        }
+        exact, near = IssueType.EXACT_DUPLICATES.value, IssueType.NEAR_DUPLICATES.value
+        near_params = self.params[near] if near in self.issue_types else None
+        if self.params[exact]["hash_type"] != "md5":
+            raise ValueError("exact_duplicates requires hash_type='md5'")
+        if near_params is not None:
+            method = near_params["hash_type"]
+            if method not in ("whash", "phash", "ahash", "dhash", "chash"):
+                raise ValueError(f"Unsupported near_duplicates hash_type: {method}")
+            size = near_params["hash_size"]
+            minimum = 1 if method in ("whash", "chash") else 2
+            if type(size) is not int or size < minimum:
+                raise ValueError(f"hash_size must be an integer >= {minimum}")
+            if method == "whash" and size & (size - 1):
+                raise ValueError("whash hash_size must be a power of two")
+        self.issues = pd.DataFrame(index=dataset.index)
+        if reference_hashes is not None:
+            validate_reference_hashes(reference_hashes, self.issues.index, near_params)
+
+        # Reuse local MD5 values, never groups formed with a previous reference table.
+        cached = imagelab_info.get(exact, {}).get("hashes")
+        complete = cached is not None and self.issues.index.isin(cached.index).all()
+        to_compute = self._get_issue_types_to_compute(
+            self.issue_types, imagelab_info if complete else {}
+        )
+        computed = self._compute_hashes(dataset, to_compute, n_jobs, verbose)
+        hashes = pd.DataFrame(index=self.issues.index)
+        hashes["md5"] = computed[exact] if exact in to_compute else cached["md5"]
+        if near_params is not None:
+            hashes["near_hash"] = computed[near]
+            hashes["hash_type"] = near_params["hash_type"]
+            hashes["hash_size"] = near_params["hash_size"]
+        # A failed image read has no digest and cannot be a duplicate.
+        hashes = hashes.dropna()
+        if reference_hashes is not None and len(reference_hashes):
+            hashes = pd.concat([reference_hashes[hashes.columns], hashes])
+
+        groups = {exact: group_hashes(hashes["md5"])}
+        if near_params is not None:
+            groups[near] = group_hashes(hashes["near_hash"])
+        self._update_info(self.issue_types, groups, imagelab_info)
+        self.info[exact]["hashes"] = hashes[["md5"]]
+        if near_params is not None:
+            self.info[near]["hashes"] = hashes
+        if exact not in self.issue_types and exact in imagelab_info:
+            # A near-only check must not replace a previous exact check's results.
+            del self.info[exact]
+        self._update_issues()
+        self._update_summary()
+
+    def _compute_hashes(
+        self,
+        dataset: Dataset,
+        to_compute: List[str],
+        n_jobs: int,
+        verbose: Optional[bool],
+    ) -> pd.DataFrame:
+        if not to_compute:
+            return pd.DataFrame(index=dataset.index)
 
         results: List[Dict[str, Union[str, int]]] = []
         if n_jobs == 1:
@@ -164,24 +225,7 @@ class DuplicateIssueManager(IssueManager):
                     )
                 )
 
-            results = sorted(results, key=lambda r: r["index"])
-
-        for result in results:
-            for issue_type in to_compute:
-                hash_str = result.get(issue_type, None)
-                if hash_str in issue_type_hash_mapping[issue_type]:
-                    issue_type_hash_mapping[issue_type][hash_str].append(
-                        result["index"]
-                    )
-                else:
-                    issue_type_hash_mapping[issue_type][hash_str] = [result["index"]]
-
-        self.issues = pd.DataFrame(index=dataset.index)
-        self._update_info(self.issue_types, issue_type_hash_mapping, imagelab_info)
-        self._update_issues()
-        self._update_summary()
-
-        return
+        return pd.DataFrame(results, columns=["index", *to_compute]).set_index("index")
 
     def _update_summary(self) -> None:
         summary_dict = {}
@@ -209,7 +253,9 @@ class DuplicateIssueManager(IssueManager):
                 score = 1.0 / len(
                     s
                 )  # will never be 0 because all images in this set are duplicated
-                score_df.loc[s, score_col] = score
+                local = [index for index in s if index in score_df.index]
+                if local:
+                    score_df.loc[local, score_col] = score
 
             self.issues = self.issues.join(score_df[[score_col]])
             self.issues[get_is_issue_colname(issue_type)] = [
@@ -249,9 +295,12 @@ class DuplicateIssueManager(IssueManager):
             )
 
     def _remove_exact_duplicates_from_near(self) -> None:
+        exact_sets = {
+            frozenset(s) for s in self.info[IssueType.EXACT_DUPLICATES.value][SETS]
+        }
         updated_sets = []
         for s in self.info[IssueType.NEAR_DUPLICATES.value][SETS]:
-            if s not in self.info[IssueType.EXACT_DUPLICATES.value][SETS]:
+            if frozenset(s) not in exact_sets:
                 updated_sets.append(s)
         self.info[IssueType.NEAR_DUPLICATES.value][SETS] = updated_sets
 
